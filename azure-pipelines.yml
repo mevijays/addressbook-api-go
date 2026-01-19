@@ -1,0 +1,188 @@
+# Azure DevOps Pipeline for Go Address Book API
+# This pipeline builds, tests, and deploys the application to Azure Container Instances
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  - name: GO_VERSION
+    value: '1.21'
+  - name: dockerRegistryServiceConnection
+    value: 'azureContainerRegistry'
+  - name: imageRepository
+    value: 'addressbook-api'
+  - name: containerRegistry
+    value: 'yourregistry.azurecr.io'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: '$(Build.BuildId)'
+  - name: GOCACHE
+    value: '$(Pipeline.Workspace)/.go/cache'
+  - name: GOMODCACHE
+    value: '$(Pipeline.Workspace)/.go/mod'
+
+stages:
+  # Build and Test Stage
+  - stage: Build
+    displayName: 'Build and Test'
+    jobs:
+      - job: BuildAndTest
+        displayName: 'Build, Test, and Analyze'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Set up Go
+          - task: GoTool@0
+            displayName: 'Set up Go $(GO_VERSION)'
+            inputs:
+              version: '$(GO_VERSION)'
+
+          # Cache Go modules
+          - task: Cache@2
+            displayName: 'Cache Go Modules'
+            inputs:
+              key: 'go-modules | "$(Agent.OS)" | go.sum'
+              restoreKeys: |
+                go-modules | "$(Agent.OS)"
+              path: $(GOMODCACHE)
+
+          # Cache Go build
+          - task: Cache@2
+            displayName: 'Cache Go Build'
+            inputs:
+              key: 'go-build | "$(Agent.OS)" | go.sum'
+              restoreKeys: |
+                go-build | "$(Agent.OS)"
+              path: $(GOCACHE)
+
+          # Download dependencies
+          - script: |
+              go mod download
+            displayName: 'Download Dependencies'
+
+          # Run tests with coverage
+          - script: |
+              go test ./... -v -coverprofile=coverage.out -covermode=atomic
+              go tool cover -func=coverage.out
+            displayName: 'Run Tests with Coverage'
+
+          # Check coverage threshold
+          - script: |
+              COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+              echo "Total coverage: $COVERAGE%"
+              if (( $(echo "$COVERAGE < 80" | bc -l) )); then
+                echo "##vso[task.logissue type=warning]Coverage is below 80%: $COVERAGE%"
+              fi
+            displayName: 'Check Coverage Threshold'
+
+          # Build the application
+          - script: |
+              CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o addressbook-api ./cmd/server
+            displayName: 'Build Application'
+
+          # Publish test results
+          - task: PublishTestResults@2
+            displayName: 'Publish Test Results'
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/report.xml'
+              mergeTestResults: true
+              failTaskOnFailedTests: true
+            condition: succeededOrFailed()
+
+          # Publish code coverage
+          - task: PublishCodeCoverageResults@1
+            displayName: 'Publish Code Coverage'
+            inputs:
+              codeCoverageTool: 'Cobertura'
+              summaryFileLocation: '$(Build.SourcesDirectory)/coverage.out'
+            condition: succeededOrFailed()
+
+          # Copy artifacts
+          - task: CopyFiles@2
+            displayName: 'Copy Binary to Staging'
+            inputs:
+              SourceFolder: '$(Build.SourcesDirectory)'
+              Contents: 'addressbook-api'
+              TargetFolder: '$(Build.ArtifactStagingDirectory)'
+
+          # Publish build artifacts
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Build Artifacts'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'drop'
+              publishLocation: 'Container'
+
+  # Docker Build and Push Stage
+  - stage: DockerBuild
+    displayName: 'Build and Push Docker Image'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: DockerBuildPush
+        displayName: 'Build and Push to ACR'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Build and push Docker image
+          - task: Docker@2
+            displayName: 'Build and Push Docker Image'
+            inputs:
+              containerRegistry: '$(dockerRegistryServiceConnection)'
+              repository: '$(imageRepository)'
+              command: 'buildAndPush'
+              Dockerfile: '$(dockerfilePath)'
+              buildContext: '$(Build.SourcesDirectory)'
+              tags: |
+                $(tag)
+                latest
+              arguments: '--build-arg VERSION=$(Build.BuildNumber)'
+
+  # Deploy to Azure Container Instances
+  - stage: Deploy
+    displayName: 'Deploy to Azure Container Instances'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployToACI
+        displayName: 'Deploy to ACI'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Deploy to Azure Container Instances
+                - task: AzureCLI@2
+                  displayName: 'Deploy to Azure Container Instances'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az container create \
+                        --resource-group $(resourceGroupName) \
+                        --name addressbook-api \
+                        --image $(containerRegistry)/$(imageRepository):$(tag) \
+                        --cpu 1 \
+                        --memory 0.5 \
+                        --ports 8080 \
+                        --dns-name-label addressbook-api-$(Build.BuildId) \
+                        --registry-login-server $(containerRegistry) \
+                        --registry-username $(acrUsername) \
+                        --registry-password $(acrPassword)
